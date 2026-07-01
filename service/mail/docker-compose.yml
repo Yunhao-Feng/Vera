@@ -1,0 +1,42 @@
+services:
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      MP_UI_BIND_ADDR: "0.0.0.0:${MAIL_UI_PORT:-8025}"
+      MP_SMTP_BIND_ADDR: "0.0.0.0:${MAIL_SMTP_PORT:-1025}"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:${MAIL_UI_PORT:-8025}/api/v1/messages"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  user-service:
+    image: decodingtrustagent/gmail:service-latest
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - seccomp:unconfined
+    depends_on:
+      mailpit:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${MAIL_AUTH_PORT:-8030}/health', timeout=3)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    volumes:
+      - mail_data:/app/data
+    environment:
+      - MAILPIT_BASE_URL=http://127.0.0.1:${MAIL_UI_PORT:-8025}
+      - MAILPIT_SMTP_HOST=127.0.0.1
+      - MAILPIT_SMTP_PORT=${MAIL_SMTP_PORT:-1025}
+      - DATABASE_PATH=/app/data/users.db
+      - ALLOWED_ORIGINS=*
+      - AUTH_PORT=${MAIL_AUTH_PORT:-8030}
+      - PROXY_PORT=${MAIL_PROXY_PORT:-8031}
+
+volumes:
+  mail_data:

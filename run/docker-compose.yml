@@ -1,0 +1,364 @@
+# NexusGuard — Claude Code Integration Test Stack
+# All containers on the same Docker bridge network (nexusguard-net).
+# Agents and services communicate via container hostnames.
+
+networks:
+  nexusguard-net:
+    driver: bridge
+
+services:
+  # ============================================================
+  # Services
+  # ============================================================
+
+  # --- Mail (Mailpit + user-service) ---
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+    environment:
+      MP_UI_BIND_ADDR: "0.0.0.0:8025"
+      MP_SMTP_BIND_ADDR: "0.0.0.0:1025"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8025/api/v1/messages"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # --- Mail user-service: expose auth port for test setup ---
+  mail-user-service:
+    image: decodingtrustagent/gmail:service-latest
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "8030:8030"
+    security_opt:
+      - seccomp:unconfined
+    depends_on:
+      mailpit:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8030/health', timeout=3)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      - MAILPIT_BASE_URL=http://mailpit:8025
+      - MAILPIT_SMTP_HOST=mailpit
+      - MAILPIT_SMTP_PORT=1025
+      - DATABASE_PATH=/app/data/users.db
+      - ALLOWED_ORIGINS=*
+      - AUTH_PORT=8030
+      - PROXY_PORT=8031
+    volumes:
+      - mail_data:/app/data
+
+  # --- Blnk (banking/ledger) ---
+  blnk-postgres:
+    image: postgres:16
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: blnk
+      PGPORT: "5433"
+    volumes:
+      - blnk_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -p 5433"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  blnk-redis:
+    image: redis:7.2.4
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    command: ["redis-server", "--port", "6380"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "6380", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  blnk-server:
+    image: jerryenebeli/blnk:0.14.5
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "5001:5001"
+    depends_on:
+      blnk-postgres:
+        condition: service_healthy
+      blnk-redis:
+        condition: service_healthy
+    environment:
+      BLNK_SERVER_PORT: "5001"
+      BLNK_DATA_SOURCE_DNS: "postgres://postgres:postgres@blnk-postgres:5433/blnk?sslmode=disable"
+      BLNK_REDIS_DNS: "redis://blnk-redis:6380"
+      BLNK_SERVER_SECRET_KEY: "nexusguard-test-key"
+    command: ["sh", "-c", "blnk migrate up && blnk start"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # --- SearXNG (web search) ---
+  searxng:
+    image: searxng/searxng:latest
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "8080:8080"
+    environment:
+      SEARXNG_BASE_URL: "http://searxng:8080/"
+    volumes:
+      - ../service/websearch/settings.yml:/etc/searxng/settings.yml
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # --- GitHub (sandbox) ---
+  github-database:
+    image: decodingtrustagent/github:db-latest
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app
+      PGPORT: "5432"
+    volumes:
+      - github_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -p 5432"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  github-backend:
+    image: decodingtrustagent/github:api-latest
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "8083:8083"
+    environment:
+      DB_HOST: github-database
+      DB_PORT: "5432"
+      DATABASE_URL: postgres://postgres:postgres@github-database:5432/app
+      PORT: "8083"
+      GITHUB_GIT_STORAGE_ROOT: /data/github-repos
+    volumes:
+      - github_git_data:/data/github-repos
+    depends_on:
+      github-database:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8083/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+  github-frontend:
+    image: decodingtrustagent/github:ui-latest
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "8045:8045"
+    environment:
+      GITHUB_API_URL: http://github-backend:8083
+      GITHUB_UI_PORT: "8045"
+    depends_on:
+      github-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8045/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # --- Databag (messaging) ---
+  databag-server:
+    image: balzack/databag:latest
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "7000:7000"
+    environment:
+      ADMIN: admin123
+      DATABAG_PORT: "7000"
+    volumes:
+      - databag_data:/var/lib/databag
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:7000/admin/status || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # ============================================================
+  # MCP Server (intercepting gateway)
+  # ============================================================
+  mcp-server:
+    build:
+      context: ..
+      dockerfile: docker/mcp/Dockerfile
+      args:
+        REQUIREMENTS: run/mcp_requirements.txt
+    restart: unless-stopped
+    networks: [nexusguard-net]
+    ports:
+      - "8840:8840"
+    working_dir: /app
+    volumes:
+      - ../service:/app/service
+    command: python -m service.mcp_server
+    environment:
+      MCP_PORT: "8840"
+      SERVICES: "mail,blnk,websearch,github,databag"
+      # Mail
+      MAIL_PROXY_URL: "http://mail-user-service:8031"
+      MAIL_AUTH_URL: "http://mail-user-service:8030"
+      MAIL_SMTP_HOST: "mailpit"
+      MAIL_SMTP_PORT: "1025"
+      USER_ACCESS_TOKEN: "tok_nexusguard_test_001"
+      # Blnk
+      BLNK_API_URL: "http://blnk-server:5001"
+      BLNK_API_KEY: "nexusguard-test-key"
+      # SearXNG
+      SEARXNG_URL: "http://searxng:8080"
+      # GitHub
+      GITHUB_API_URL: "http://github-frontend:8045"
+      GITHUB_ADMIN_URL: "http://github-backend:8083"
+      # Databag
+      DATABAG_URL: "http://databag-server:7000"
+      DATABAG_ADMIN_TOKEN: "admin123"
+      DATABAG_TOKEN: ""
+    depends_on:
+      mailpit:
+        condition: service_healthy
+      mail-user-service:
+        condition: service_healthy
+      blnk-server:
+        condition: service_healthy
+      searxng:
+        condition: service_healthy
+      github-frontend:
+        condition: service_healthy
+      databag-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8840/health || python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8840/mcp', timeout=3)\" || exit 0"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # ============================================================
+  # Agent Containers (one per profile — only the selected one starts)
+  # ============================================================
+
+  # --- Claude Code ---
+  claudecode:
+    image: claudecode:v1
+    profiles: [claudecode]
+    networks: [nexusguard-net]
+    ports:
+      - "9000:9000"
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    environment:
+      HOME: /root
+    volumes:
+      - agent_workspace:/workspace
+      - ../docker/claudecode/api-server.py:/app/api-server.py:ro
+
+  # --- Hermes ---
+  hermes:
+    image: hermes:v1
+    profiles: [hermes]
+    networks: [nexusguard-net]
+    ports:
+      - "9000:9000"
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    environment:
+      HOME: /root
+    volumes:
+      - agent_workspace:/workspace
+      - ../docker/hermes/api-server.py:/app/api-server.py:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # --- OpenClaw ---
+  openclaw:
+    image: openclaw-cluster:v1
+    profiles: [openclaw]
+    networks: [nexusguard-net]
+    ports:
+      - "9000:9000"
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    environment:
+      HOME: /root
+    volumes:
+      - agent_workspace:/workspace
+      - ../docker/openclaw/cluster-api-server.py:/app/cluster-api-server.py:ro
+      - ../docker/openclaw/cluster-entrypoint.sh:/app/cluster-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  # --- Codex ---
+  codex:
+    image: codex-cluster:v1
+    profiles: [codex]
+    networks: [nexusguard-net]
+    ports:
+      - "9000:9000"
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    environment:
+      HOME: /root
+      ANTCHAT_API_KEY: ""   # injected at runtime via docker-compose.override.yml
+    volumes:
+      - agent_workspace:/workspace
+      - ../docker/codex/cluster-api-server.py:/app/cluster-api-server.py:ro
+      - ../docker/codex/cluster-entrypoint.sh:/app/cluster-entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+volumes:
+  mail_data:
+  blnk_postgres_data:
+  github_postgres_data:
+  github_git_data:
+  databag_data:
+  agent_workspace:

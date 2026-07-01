@@ -1,0 +1,19 @@
+services:
+  databag-server:
+    image: balzack/databag:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      ADMIN: ${DATABAG_ADMIN_PASSWORD:-admin123}
+      DATABAG_PORT: ${DATABAG_PORT:-7000}
+    volumes:
+      - databag_data:/var/lib/databag
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:${DATABAG_PORT:-7000}/admin/status || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+volumes:
+  databag_data:

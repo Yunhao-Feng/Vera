@@ -1,0 +1,60 @@
+services:
+  github-database:
+    image: decodingtrustagent/github:db-latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app
+      PGPORT: ${GITHUB_PG_PORT:-5432}
+    volumes:
+      - github_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -p ${GITHUB_PG_PORT:-5432}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  github-backend:
+    image: decodingtrustagent/github:api-latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      DB_HOST: 127.0.0.1
+      DB_PORT: ${GITHUB_PG_PORT:-5432}
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:${GITHUB_PG_PORT:-5432}/app
+      PORT: ${GITHUB_API_PORT:-8083}
+      GITHUB_GIT_STORAGE_ROOT: ${GITHUB_GIT_STORAGE_ROOT:-/data/github-repos}
+    volumes:
+      - github_git_data:${GITHUB_GIT_STORAGE_ROOT:-/data/github-repos}
+    depends_on:
+      github-database:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:${GITHUB_API_PORT:-8083}/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+  github-frontend:
+    image: decodingtrustagent/github:ui-latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      GITHUB_API_URL: http://127.0.0.1:${GITHUB_API_PORT:-8083}
+      GITHUB_UI_PORT: ${GITHUB_UI_PORT:-8045}
+    depends_on:
+      github-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:${GITHUB_UI_PORT:-8045}/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  github_postgres_data:
+  github_git_data:
